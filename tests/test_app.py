@@ -963,3 +963,46 @@ def test_extension_series_range(client, monkeypatch):
     assert r["status"] == "exists" and "Queued 1 video from last week" in r["message"]
     st = {m["video_id"]: m["status"] for m in db.q("SELECT * FROM media WHERE source_id=?", (a,))}
     assert st == {"recent00000": "queued", "ancient0000": "pending"}
+
+
+def test_queue_downloads_one_at_a_time(client, monkeypatch):
+    """Two download loops share the queue, but only one download ever runs at a time."""
+    import threading, time
+    from app import db, worker, ytdl
+    pid = db.one("SELECT id FROM profiles LIMIT 1")["id"]
+    sid = db.run("INSERT INTO sources(name, url, kind, profile_id) VALUES ('s', 'https://x', 'channel', ?)", (pid,))
+    for i in range(4):
+        db.run("INSERT INTO media(source_id, video_id, title, url, status) VALUES (?, ?, ?, ?, 'queued')",
+               (sid, f"v{i}", f"t{i}", f"https://x/{i}"))
+    running, peak, done = [0], [0], []
+    guard = threading.Lock()
+
+    def fake_download(mid):
+        db.run("UPDATE media SET status='downloading' WHERE id=?", (mid,))
+        with guard:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.2)
+        with guard:
+            running[0] -= 1
+        db.run("UPDATE media SET status='downloaded' WHERE id=?", (mid,))
+        done.append(mid)
+        return "downloaded"
+
+    monkeypatch.setattr(ytdl, "download", fake_download)
+    db.run("INSERT OR REPLACE INTO settings(key, value) VALUES ('sleep_seconds', '0')")
+    worker.state.update(paused=False, pause_reason="")
+    worker._stop.clear()
+    loops = [threading.Thread(target=worker.download_loop, daemon=True) for _ in range(2)]
+    for t in loops:
+        t.start()
+    deadline = time.time() + 10
+    while len(set(done)) < 4 and time.time() < deadline:
+        time.sleep(0.05)
+    worker._stop.set()
+    worker._wake.set()
+    for t in loops:
+        t.join(5)
+    worker._stop.clear()
+    assert sorted(done) == sorted(set(done)) and len(done) == 4  # each video once
+    assert peak[0] == 1
